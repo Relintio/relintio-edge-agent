@@ -2,7 +2,7 @@
   "$schema": "https://www.schemastore.org/package.json",
   "name": "@relintio/edge-core",
   "version": "1.0.0",
-  "description": "The Relintio agent protocol for Web-standard edge runtimes. Shared engine behind @relintio/vercel, @relintio/supabase and @relintio/firebase.",
+  "description": "The Relintio agent protocol for Web-standard edge runtimes. Shared engine behind @relintio/vercel and @relintio/supabase.",
   "type": "module",
   "license": "SEE LICENSE IN LICENSE",
   "author": {
