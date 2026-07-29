@@ -1,0 +1,51 @@
+{
+  "$schema": "https://www.schemastore.org/package.json",
+  "name": "@relintio/edge-core",
+  "version": "1.0.0",
+  "description": "The Relintio agent protocol for Web-standard edge runtimes. Shared engine behind @relintio/vercel, @relintio/supabase and @relintio/firebase.",
+  "type": "module",
+  "license": "SEE LICENSE IN LICENSE",
+  "author": {
+    "name": "Relintio",
+    "url": "https://relintio.com"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Relintio/relintio-edge-agent.git"
+  },
+  "homepage": "https://relintio.com/docs",
+  "bugs": {
+    "url": "https://github.com/Relintio/relintio-edge-agent/issues"
+  },
+  "keywords": [
+    "relintio",
+    "edge",
+    "middleware",
+    "security",
+    "waf",
+    "bot-detection",
+    "vercel",
+    "supabase",
+    "deno"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "sideEffects": false,
+  "publishConfig": {
+    "access": "public"
+  },
+  "files": [
+    "src/",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test --test-timeout=10000 test/parity.test.mjs test/rules.test.mjs test/guard.test.mjs"
+  },
+  "exports": {
+    ".": "./src/index.js",
+    "./crypto": "./src/crypto.js",
+    "./rules": "./src/rules.js"
+  }
+}
