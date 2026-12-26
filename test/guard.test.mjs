@@ -309,6 +309,38 @@ describe('the verdict', () => {
 
     assert.equal(await new EdgeGuard({ licenseKey: LICENSE, apiUrl: API }).protect(request()), null);
   });
+
+  it('reads a whitelist entry written as a range', async () => {
+    // The dashboard takes a range wherever it takes an address, and an
+    // allowlist that answers no is an operator locked out of their own site.
+    stubPlatform({ verify: { rules: [blockRule], whitelist_ips: ['203.0.113.0/24'] } });
+
+    assert.equal(await new EdgeGuard({ licenseKey: LICENSE, apiUrl: API }).protect(request()), null);
+  });
+
+  it('does not read a range as covering an address outside it', async () => {
+    stubPlatform({ verify: { rules: [blockRule], whitelist_ips: ['198.51.100.0/24'] } });
+
+    assert.equal((await new EdgeGuard({ licenseKey: LICENSE, apiUrl: API }).protect(request())).status, 403);
+  });
+
+  it('releases a path the licence marks as bypassed', async () => {
+    stubPlatform({ verify: { rules: [blockRule], bypass_paths: ['/webhooks/'] } });
+    const guard = new EdgeGuard({ licenseKey: LICENSE, apiUrl: API });
+
+    assert.equal(await guard.protect(request('https://shop.example.com/webhooks/stripe')), null);
+    assert.equal((await guard.protect(request('https://shop.example.com/orders'))).status, 403);
+  });
+
+  it('matches a range rule against the address rather than against its text', async () => {
+    // A dashboard ip_block rule accepts a range, and the platform sends it
+    // through unchanged with the `equals` condition.
+    stubPlatform({
+      verify: { rules: [{ ...blockRule, pattern: '203.0.113.0/24' }] },
+    });
+
+    assert.equal((await new EdgeGuard({ licenseKey: LICENSE, apiUrl: API }).protect(request())).status, 403);
+  });
 });
 
 describe('the passport', () => {
@@ -376,7 +408,7 @@ describe('the meter', () => {
   });
 
   it('samples allows at the platform rate', () => {
-    assert.equal(ALLOW_SAMPLE_RATE, 0.01, 'must match UsageMeterService::ALLOW_SAMPLE_RATE');
+    assert.equal(ALLOW_SAMPLE_RATE, 0.01, 'must match the platform allow-sample rate');
 
     const real = Math.random;
 

@@ -1,5 +1,5 @@
 /**
- * Synced-rule matching, to `contracts/rule-conditions-v1.json`.
+ * Synced-rule matching, to the platform's shared rule-condition contract.
  *
  * That contract exists because this logic was written twelve times and
  * disagreed with itself: four SDKs had no branch for the `header` type at all,
@@ -12,28 +12,51 @@
  * This file must never be the place the semantics are decided.
  */
 
-/** Scores the platform attaches to each action, per the contract. */
-export const ACTION_SCORES = { block: 100, challenge: 60, log: 0 };
+import { cidrContains } from './ip.js';
 
-/** A rule with a score at or above this makes the whole request a block. */
-export const BLOCK_SCORE = 100;
-
-/** And at or above this, a challenge. */
-export const CHALLENGE_SCORE = 50;
+/**
+ * Scores the platform attaches to each action, as last synced.
+ *
+ * The values are the control plane's rather than this package's: they arrive
+ * under `enforcement.action_scores` in the ruleset and are copied in here the
+ * first time `evaluate` is given them, so this reflects what is being sent
+ * instead of holding a second copy. Empty before the first sync.
+ *
+ * Nothing on the decision path reads it. Every rule the platform emits already
+ * carries its own `score`; this is here so a caller inspecting a rule can name
+ * what an action is worth.
+ */
+export const ACTION_SCORES = {};
 
 const KNOWN_CONDITIONS = ['equals', 'contains', 'regex'];
 
 /**
  * Evaluate every rule against one request.
  *
+ * `enforcement` is the block the synced policy carries. Its `rule_thresholds`
+ * decide what a running total escalates to on its own, which is how two rules
+ * that each only ask for a challenge can add up to a block. Those numbers are
+ * not held here: they are per-licence values on the control plane's side of the
+ * line, and this package is public.
+ *
+ * Called without them, or with a policy carrying none, a total escalates
+ * nothing and the verdict is whatever the matched rules themselves asked for.
+ * That is the posture the guard already takes with no ruleset at all, and the
+ * alternative would be to write the numbers back into a published package.
+ *
  * @param {Array<object>} rules
  * @param {{ ip?: string, path?: string, userAgent?: string, headers?: Headers|object }} facts
+ * @param {object} [enforcement]
  * @returns {{ score: number, action: 'allow'|'challenge'|'block', matched: Array<object> }}
  */
-export function evaluate(rules, facts) {
+export function evaluate(rules, facts, enforcement) {
   let score = 0;
   let action = 'allow';
   const matched = [];
+
+  if (enforcement && typeof enforcement.action_scores === 'object' && enforcement.action_scores !== null) {
+    Object.assign(ACTION_SCORES, enforcement.action_scores);
+  }
 
   for (const rule of Array.isArray(rules) ? rules : []) {
     if (!matchRule(rule, facts)) {
@@ -50,9 +73,15 @@ export function evaluate(rules, facts) {
     }
   }
 
-  if (score >= BLOCK_SCORE) {
+  const rungs = enforcement && typeof enforcement.rule_thresholds === 'object' && enforcement.rule_thresholds !== null
+    ? enforcement.rule_thresholds
+    : null;
+  const blockAt = rungs ? Number(rungs.block) : NaN;
+  const challengeAt = rungs ? Number(rungs.challenge) : NaN;
+
+  if (Number.isFinite(blockAt) && score >= blockAt) {
     action = 'block';
-  } else if (score >= CHALLENGE_SCORE && action !== 'block') {
+  } else if (Number.isFinite(challengeAt) && score >= challengeAt && action !== 'block') {
     action = 'challenge';
   }
 
@@ -84,7 +113,7 @@ export function matchRule(rule, facts) {
 
   switch (String(rule.type || '')) {
     case 'ip':
-      return matchValue(facts.ip, pattern, condition);
+      return matchIp(facts.ip, pattern, condition);
     case 'user_agent':
       return matchValue(facts.userAgent, pattern, condition);
     case 'path':
@@ -94,6 +123,26 @@ export function matchRule(rule, facts) {
     default:
       return false;
   }
+}
+
+/**
+ * An `ip` pattern takes two shapes, per the contract.
+ *
+ * A bare address is compared as a value. One carrying a `/` is a CIDR range,
+ * and under `equals` the question it asks is containment rather than equality:
+ * an operator who writes `203.0.113.0/24` means the range, and a string
+ * comparison against it can only ever answer no.
+ *
+ * Range containment is defined for `equals` alone. `contains` and `regex` are
+ * questions about the text of an address, and the platform emits neither for
+ * this type.
+ */
+export function matchIp(subject, pattern, condition) {
+  if (condition === 'equals' && pattern.includes('/')) {
+    return cidrContains(subject, pattern);
+  }
+
+  return matchValue(subject, pattern, condition);
 }
 
 /**

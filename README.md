@@ -48,7 +48,7 @@ ESM only — `"type": "module"` and an `exports` map with no `require` condition
 | --- | --- |
 | `@relintio/edge-core` | `EdgeGuard`, `evaluate`, `matchRule`, the passport and signing functions, and the `AGENT_VERSION`, `ALLOW_SAMPLE_RATE`, `RULES_TTL_SECONDS`, `CONTROL_PLANE_TIMEOUT_MS` and `ACTION_SCORES` constants |
 | `@relintio/edge-core/crypto` | the same crypto surface plus `PASSPORT_SKEW_SECONDS` and the raw `sha256Hex`, `hmacSha256`, `hmacVerify` |
-| `@relintio/edge-core/rules` | rule matching plus the `BLOCK_SCORE` and `CHALLENGE_SCORE` thresholds, which the root entry does not re-export |
+| `@relintio/edge-core/rules` | `evaluate`, `matchRule` and `ACTION_SCORES` on their own, without the guard |
 
 ## Registration
 
@@ -91,28 +91,39 @@ That is why this sits beside the Node agent rather than inside it. `@relintio/ag
 2. **Token exchange.** A `?up_token` in the query string is verified and swapped for a passport cookie. This is ahead of the policy fetch, so a visitor who has just solved a challenge is admitted even while the control plane is unreachable.
 3. **Passport cookie.** A valid `relintio_passport` returns `null` — someone who has already proved themselves is not re-scored, and no `/agent/verify` call is made on their behalf.
 4. **Policy.** The cached ruleset, refreshed when it is older than the TTL. No policy at all means `null`.
-5. **`bypass_paths`** from the fetched settings, then **`whitelist_ips`**, an exact string match against the resolved address.
-6. **`evaluate`** over the synced rules, and the verdict below.
+5. **`bypass_paths`** from the fetched settings, then **`whitelist_ips`**, matched against the resolved address as an address or as a CIDR range.
+6. **The shared blocklist.** `global_blocked_ips`, then `blocked_cidrs`, recorded as `global_blocklist` and `blocked_cidr`. Same position and same reason codes as every other Relintio agent, so an entry in the event log does not say which runtime wrote it. `whitelist_ips` is read first and wins: the shared list is compiled from what other sites saw, and the address it caught may be your office.
+7. **`evaluate`** over the synced rules, and the verdict below.
 
-The address is `context.ip` when the platform supplies one, otherwise the first of `cf-connecting-ip`, `x-real-ip`, or the leading entry of `x-forwarded-for`, otherwise the empty string. The reported country is `context.country`, then `cf-ipcountry`, then `x-vercel-ip-country`, then `XX`.
+The address is `context.ip` when the platform supplies one, otherwise it falls back to the usual proxy forwarding headers, otherwise the empty string. The reported country is `context.country`, then the platform's country header, then the undetermined-country state.
+
+## The shared blocklist in an isolate
+
+The two lists are prepared once when a policy is applied and answered per request without walking anything: the addresses as a `Set`, the ranges reduced to an integer base and a mask, grouped by prefix length and probed once per distinct length. A lookup measures around half a microsecond and does not move with the size of the list.
+
+**The address list is capped and the ranges are not.** A long-lived agent pays for a list once per process; an isolate pays per cold start, on the critical path of a request. Measured on V8 at the sizes this feed reaches, the whole address list costs roughly six milliseconds to parse, close to forty to turn into a set, and around eight megabytes of heap. That is not a trade worth making on middleware whose entire budget is single digits, so this runtime holds the most recently added entries and no more. The ranges stay whole because a few thousand of them cover several orders of magnitude more addresses than the same count of individual entries.
+
+Past the cap it enforces fewer entries, never none, and never fails a sync: the newest half of an oversized list is still enforced and the ranges are untouched. If you need every individual entry applied on every request, that is what an origin agent is for.
+
+Entries the platform sends that this runtime cannot read — a malformed address, a prefix length out of bounds for its family — are dropped when the list is prepared. They cost nothing per request and can never throw on the decision path.
 
 ## Rule matching
 
-`matchRule` implements `contracts/rule-conditions-v1.json`, and `test/rules.test.mjs` loads that file and runs its vectors rather than restating them — a thirteenth implementation asserting against its own idea of the semantics would only add a fourteenth opinion. The test also asserts at least 25 vectors were loaded, so a moved or emptied contract fails loudly instead of passing vacuously.
+`matchRule` implements the platform's shared rule-condition contract, and `test/rules.test.mjs` loads that contract and runs its vectors rather than restating them: an implementation asserting against its own idea of the semantics would only add another opinion. The test also asserts a minimum number of vectors were loaded, so a moved or emptied contract fails loudly instead of passing vacuously.
 
 The types are `ip`, `path`, `user_agent` and `header`. A `header` pattern with no colon tests that the header is present with a non-empty value; `Name: value` tests the named header, with whitespace around the colon trimmed and the name matched case-insensitively. Headers are read through `.get()` when given a `Headers` object and by a case-insensitive key scan when given a plain object, so the matcher works on hosts that hand you either. The conditions are `equals` (exact, case-insensitive), `contains` (substring, case-insensitive) and `regex`, compiled with `RegExp`; a pattern that does not compile never matches and never throws.
+
+An `ip` pattern carrying a `/` is a CIDR range rather than a value: under `equals`, `203.0.113.0/24` asks whether the client address is inside the range. Both address families work, an address of one family is never inside a range of the other, and a prefix length out of bounds for its family holds nothing. That is how the dashboard's own IP rules accept a range, so the same rule covers the same addresses on every runtime.
 
 An unrecognised condition is rejected before the type is even looked at, and an unrecognised type never matches. Both are the contract rather than caution: four SDKs had no `header` branch at all, so a rule authored in the dashboard scored zero and reported nothing in those runtimes, and three others accepted `regex` and then substring-matched it, so a rule written `^/admin$` matched `/administrator`.
 
 ## The verdict
 
-Scores from every matching rule are summed. The action escalates on the way through — a matched `block` rule is never de-escalated by a later one — and the total is then compared against the thresholds.
+Scores from every matching rule are summed. The action escalates on the way through: a matched `block` rule is never de-escalated by a later one. A matched rule with `action: "block"` is a block, and one with `action: "challenge"` is a challenge unless something already said block.
 
-| Condition | Verdict |
-| --- | --- |
-| A matched rule with `action: "block"`, or a total score of 100 or more | block |
-| A matched rule with `action: "challenge"`, or a total score of 50 or more | challenge |
-| Otherwise | allow |
+A running total escalates on its own as well, which is how two rules that each only ask for a challenge add up to a block. The two rungs it escalates on are not in this package: they are per-licence values delivered under `enforcement.rule_thresholds` in the synced ruleset, and `evaluate` takes that block as its third argument. Called without it, or with a policy carrying none, a total escalates nothing and each matched rule's own action stands.
+
+`ACTION_SCORES` is filled in from the same block on the first call that carries one, so it shows what the control plane is sending rather than a second copy of it. Nothing on the decision path reads it: every rule already carries its own `score`.
 
 The contract's scores are `block` 100, `challenge` 60 and `log` 0, and `test/rules.test.mjs` asserts `ACTION_SCORES` against those numbers rather than against a copy. Accumulation is the point: two `challenge` rules matching the same request sum to 120 and become a block.
 
@@ -169,11 +180,11 @@ The `rules` guard is the one worth dwelling on. A `200` carrying `{"status": "er
 
 ## Edge cases
 
-**The resolved address comes from headers a client can set.** `cf-connecting-ip`, `x-real-ip` and `x-forwarded-for` are read with no notion of a trusted hop. On a platform that overwrites them this is right; on one that appends, a visitor can choose their own address and evade an `ip` rule — or claim one in `whitelist_ips`, which is an exact string match on that same value. Pass `context.ip` whenever the platform resolves it, because it is trusted ahead of every header.
+**The resolved address comes from headers a client can set.** The usual proxy forwarding headers are read with no notion of a trusted hop. On a platform that overwrites them at its edge this is correct; anything in front of the function that appends rather than overwrites changes the answer. Pass `context.ip` whenever the platform resolves it, because it is trusted ahead of every header, and sit behind a proxy that strips inbound forwarding headers.
 
 **Everything is per isolate.** The ruleset cache and the single-flight refresh live on the instance, so a platform that starts an isolate per region or per burst fetches the ruleset once per isolate rather than once per deployment. A rule changed in the dashboard takes effect within `rulesTtlSeconds` per isolate, not globally at once.
 
-**Allowed requests are reported at 1%.** `ALLOW_SAMPLE_RATE` is a constant and deliberately not an option: the platform multiplies reported allows back up by it, and an install sampling differently would report a number the platform then corrects with the wrong figure. Blocks and challenges are never sampled — they are the security record. The console therefore shows roughly one allow in a hundred, and that is not a reporting fault.
+**Allowed requests are sampled.** `ALLOW_SAMPLE_RATE` is a constant and deliberately not an option: the platform multiplies reported allows back up by it, and an install sampling differently would report a number the platform then corrects with the wrong figure. Blocks and challenges are never sampled, being the security record. The console therefore shows a fraction of allowed traffic, and that is not a reporting fault.
 
 **Telemetry without `waitUntil` is best-effort.** The report is never awaited on the request path — a test holds `/agent/log` open forever and asserts the response still returns — so on a host that gives you no `waitUntil`, or if you do not pass the context through, the isolate may be torn down before the report lands.
 
@@ -182,6 +193,78 @@ The `rules` guard is the one worth dwelling on. A `200` carrying `{"status": "er
 **The challenge URL is derived by stripping a trailing `/v1`.** With the default `apiUrl` that gives `https://api.relintio.com/challenge`. An `apiUrl` that does not end in `/v1` keeps its whole path and has `/challenge` appended to it.
 
 **The parity test needs the Node agent beside it.** It imports `../../node/src/node-utils.js` by relative path, so it runs in the monorepo and not from the published tarball, which ships `src/`, `README.md` and `LICENSE` only.
+
+## Protection layers
+
+Geo fencing, the VPN and proxy shield, SEO Safety and the Obsidian output layer
+reach this runtime as of this release. Before it they did not: a geo fence saved
+in the dashboard synced to nothing here, enforced nothing, and recorded no event
+saying it had been skipped.
+
+The policy arrives in a `layers` block on `/agent/verify`, and it is **opted into
+rather than pushed**. The agent sends `layers_version` on every sync; a control
+plane that does not recognise the version answers without the block, and an
+agent that does not send it receives the payload it always did. That handshake is
+why upgrading is safe in either direction.
+
+| Layer | Where it sits | What it records |
+| --- | --- | --- |
+| Trap paths | Immediately after the licence's bypass paths | `honeypot` |
+| SEO Safety | After the licence allowlist, before the shared blocklist | `seo_safety`, `seo_disabled_crawler`, `fake_crawler`, `seo_unverified` |
+| Geo fence | Between the shared address list and the shared range list | `geo_soft`, `geo_undetermined` |
+| VPN and proxy shield | After the shared lists, before your own rules | `vpn_proxy`, `vpn_unresolved` |
+| Obsidian | On the response, after the request was allowed | not a decision |
+
+Those reason codes are the same strings every runtime on the fleet writes, so an
+entry in your event log does not say which package produced it. The order is the
+same too, and it is not arbitrary: `contracts/policy-layers-v1.json` in the
+platform repository states it, carries vectors for it, and a cross-runtime suite
+drives those vectors through every agent.
+
+### Fail-open is the rule, not the aspiration
+
+**No layer here blocks, challenges or delays a request because a lookup failed,
+timed out, or because the control plane is unreachable.** Nothing in the decision
+path makes a network call at all. A country and a reverse DNS name are read from
+a cache the agent fills in the background; a miss leaves the fact unresolved, the
+layer stands aside, and the reason it stood aside is recorded rather than
+swallowed. A CDN country header is read first and costs nothing, which is where
+almost all traffic resolves.
+
+Two consequences worth knowing before you rely on either. The first request from
+an address your CDN did not label is served with the country unresolved, so the
+fence does not apply to it; put a country header in front of the agent if that
+matters. And an unresolved country is allowed on **both** geo modes here,
+including an allowlist, and recorded as `geo_undetermined`. The thin-wire agents
+refuse it under an allowlist; this one does not, because refusing there is
+refusing on an answer nobody could give.
+
+### Obsidian, and where you are deployed
+
+What this guard can do with Obsidian depends on where the platform puts it, and
+`obsidianCapability()` tells you which case you are in rather than leaving you to
+assume.
+
+**Supabase Edge Functions** build their own `Response`, so the guard reports
+`body`. Pass the response you are about to return through
+`await guard.shapeResponse(response, path)` and it sets the security headers and
+appends the injection to an HTML body.
+
+**Vercel Edge Middleware** runs in front of your origin and hands the request on;
+it never sees the bytes your application produces. The guard reports `headers`
+there, sets the response headers the policy asks for, and cannot inject.
+Enable Obsidian's body-shaping modes at your origin instead.
+
+The inbound half of Obsidian, the trap paths, works on both.
+
+**Three limits an isolate imposes, stated plainly.** There is no disk, so the
+country cache lives for as long as the isolate does and is rebuilt on a cold
+start. There is no DNS at all, so the VPN shield and the SEO verification stand
+aside and record `vpn_unresolved` and `seo_unverified` unless you pass `rdns` and
+`crawlerVerified` in the guard context. And a country the platform did not put in
+a header is resolved through `waitUntil`, after the response has gone out, so the
+request in flight is never held for it; a platform that provides no `waitUntil`
+gets no resolution rather than a lookup on the critical path.
 
 ## Links
 
