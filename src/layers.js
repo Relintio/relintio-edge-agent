@@ -30,7 +30,7 @@
  */
 
 /** The layer contract this guard implements, echoed on every refresh. */
-export const LAYERS_VERSION = 1;
+export const LAYERS_VERSION = 2;
 
 export const REASON_HONEYPOT = 'honeypot';
 export const REASON_SEO_SAFETY = 'seo_safety';
@@ -128,12 +128,100 @@ export function honeypotVerdict(layers, path) {
  * Never evaluated for a static asset: a crawler admitted to fetch the page does
  * not need re-identifying to fetch the stylesheet.
  */
+function matchesAnyToken(agent, tokens) {
+  if (!Array.isArray(tokens) || tokens.length === 0) {
+    return false;
+  }
+
+  return tokens.some((token) => token && agent.includes(String(token).toLowerCase()));
+}
+
+function botActionVerdict(prefix, action) {
+  const normalized = String(action || 'allow').toLowerCase();
+
+  if (normalized === 'block') {
+    return { action: 'block', reason: `${prefix}_block` };
+  }
+  if (normalized === 'challenge') {
+    return { action: 'block', reason: `${prefix}_challenge` };
+  }
+  if (normalized === 'log') {
+    return { action: 'allow', reason: `${prefix}_log` };
+  }
+
+  return { action: 'allow', reason: `${prefix}_allow` };
+}
+
+/**
+ * Separated 6-class bot & scanner policy (contracts/policy-layers-v2.json).
+ * Runs ahead of v1 seo_enabled when layers.bot_policy_explicit is true.
+ */
+function botPolicyVerdict(layers, ranges, facts, agent) {
+  if (agent === '') {
+    return NOTHING;
+  }
+
+  // 1. Vulnerability & attack scanners
+  if (matchesAnyToken(agent, layers.sig_malicious_scanners)) {
+    return botActionVerdict('malicious_scanner', layers.bot_action_malicious_scanners);
+  }
+
+  // 2. Search engine crawlers (IP/rDNS or published-range verified; spoofers -> bad_bots; unverified -> fail-open)
+  const claimsSearch = matchesAnyToken(agent, layers.sig_google_search)
+    || matchesAnyToken(agent, layers.sig_search_crawlers);
+
+  if (claimsSearch) {
+    let verified = facts.crawlerVerified;
+    if ((verified === null || verified === undefined) && ranges && ranges.publishedCrawler(facts.ip)) {
+      verified = true;
+    }
+    if ((verified === null || verified === undefined) && ranges && ranges.confirmedSpoofer(facts.ip)) {
+      verified = false;
+    }
+    if (verified === null || verified === undefined) {
+      return { action: 'aside', reason: REASON_SEO_UNVERIFIED };
+    }
+    if (verified === true) {
+      return botActionVerdict('search_crawler', layers.bot_action_search_crawlers);
+    }
+
+    return botActionVerdict('bad_bot', layers.bot_action_bad_bots);
+  }
+
+  // 3. AI crawlers & assistants
+  if (matchesAnyToken(agent, layers.sig_ai_bots)) {
+    return botActionVerdict('ai_bot', layers.bot_action_ai_bots);
+  }
+
+  // 4. Legitimate SEO & uptime scanners
+  if (matchesAnyToken(agent, layers.sig_seo_scanners)) {
+    return botActionVerdict('seo_scanner', layers.bot_action_seo_scanners);
+  }
+
+  // 5. Platform & social bots
+  if (matchesAnyToken(agent, layers.sig_platform_bots)) {
+    return botActionVerdict('platform_bot', layers.bot_action_platform_bots);
+  }
+
+  // 6. Bad & unverified automated bots
+  if (matchesAnyToken(agent, layers.sig_bad_bots)) {
+    return botActionVerdict('bad_bot', layers.bot_action_bad_bots);
+  }
+
+  return NOTHING;
+}
+
 export function seoVerdict(layers, ranges, facts, isStatic) {
   if (!layers || isStatic) {
     return NOTHING;
   }
 
   const agent = String(facts.userAgent || '').toLowerCase();
+
+  if (layers.bot_policy_explicit === true) {
+    return botPolicyVerdict(layers, ranges, facts, agent);
+  }
+
   const claims = CRAWLER_TOKENS.some((token) => agent.includes(token));
 
   // The one answer, from whichever evidence has it.
